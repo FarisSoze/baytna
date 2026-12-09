@@ -452,3 +452,96 @@ begin
 end $$;
 revoke all on function public.leave_household(text) from public, anon;
 grant execute on function public.leave_household(text) to authenticated;
+
+-- ───────────── Home-screen widget refresh (1.1.7): the widget fetches its own summary every ~15 minutes. Safe to run more than once. ─────────────
+-- Each signed-in phone gets one long random key (bw_…). Only its sha256 is stored here; the key itself lives in the
+-- widget's shared storage, never the user's session. The key can only read the widget summary, nothing else.
+create extension if not exists pgcrypto with schema extensions;
+
+create table if not exists public.widget_keys (
+  key_hash     text primary key,
+  user_id      uuid not null unique references auth.users (id) on delete cascade,
+  household_id uuid not null references public.households (id) on delete cascade,
+  created_at   timestamptz not null default now()
+);
+-- RLS on and no policies: the table is reachable only through the two functions below.
+alter table public.widget_keys enable row level security;
+revoke all on public.widget_keys from anon, authenticated;
+
+-- A new key for the signed-in user, for their current household. Replaces any earlier key of theirs.
+create or replace function public.widget_key_create()
+returns text language plpgsql volatile security definer set search_path = '' as $$
+declare
+  me  uuid := auth.uid();
+  hh  uuid;
+  k   text;
+begin
+  if me is null then raise exception 'not_authenticated'; end if;
+  select p.household_id into hh from public.profiles p where p.id = me;
+  if hh is null then raise exception 'no_household'; end if;
+  k := 'bw_' || encode(extensions.gen_random_bytes(32), 'hex');
+  delete from public.widget_keys w where w.user_id = me;
+  insert into public.widget_keys (key_hash, user_id, household_id)
+  values (encode(extensions.digest(k, 'sha256'), 'hex'), me, hh);
+  return k;
+end $$;
+revoke all on function public.widget_key_create() from public, anon;
+grant execute on function public.widget_key_create() to authenticated;
+
+-- What the widget shows, the same as syncWidget() in the app: up to 12 active household items (not done, not appointments),
+-- urgent → soon → later and newest first within each; the first four categories with their active counts; bills paid / total.
+-- null when the key is unknown, or its owner is no longer in the household the key was made for.
+create or replace function public.widget_summary(p_key text)
+returns jsonb language plpgsql stable security definer set search_path = '' as $$
+declare
+  hx constant jsonb := '{"green":"#1FA862","blue":"#3D83F2","amber":"#D9801F","orange":"#D9801F","violet":"#8E63F0","rose":"#E0488E",
+                         "pink":"#E0488E","slate":"#7C8594","gold":"#C99A1E","teal":"#14A3A8","red":"#E0524F"}';
+  hh        uuid;
+  v_items   jsonb;
+  v_count   int;
+  v_cats    jsonb;
+  v_paid    int;
+  v_total   int;
+begin
+  if p_key is null or length(p_key) > 200 or left(p_key, 3) <> 'bw_' then return null; end if;
+  select w.household_id into hh
+    from public.widget_keys w
+    join public.profiles p on p.id = w.user_id and p.household_id = w.household_id
+   where w.key_hash = encode(extensions.digest(p_key, 'sha256'), 'hex');
+  if hh is null then return null; end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object('t', x.title, 'g', x.g, 'c', x.c, 'p', x.prio) order by x.rk, x.created_at desc, x.id), '[]'::jsonb)
+    into v_items
+    from (select i.id, i.title, i.prio, i.created_at,
+                 case i.prio when 'urgent' then 0 when 'soon' then 1 else 2 end as rk,
+                 coalesce(t.name, 'بدون فئة') as g,
+                 coalesce(hx ->> t.color, hx ->> 'slate') as c
+            from public.items i
+            left join public.tags t on t.id = i.tag_id and t.household_id = hh
+           where i.household_id = hh and not i.done and i.kind <> 'appt'
+           order by rk, i.created_at desc, i.id
+           limit 12) x;
+
+  select count(*)::int into v_count
+    from public.items i
+   where i.household_id = hh and not i.done and i.kind <> 'appt';
+
+  select coalesce(jsonb_agg(jsonb_build_object('n', c.name, 'c', c.c, 'x', c.x) order by c.created_at, c.id), '[]'::jsonb)
+    into v_cats
+    from (select t.id, t.name, t.created_at,
+                 coalesce(hx ->> t.color, hx ->> 'slate') as c,
+                 (select count(*) from public.items i
+                   where i.household_id = hh and i.tag_id = t.id and not i.done and i.kind <> 'appt')::int as x
+            from public.tags t
+           where t.household_id = hh
+           order by t.created_at, t.id
+           limit 4) c;
+
+  select (count(*) filter (where b.paid))::int, count(*)::int into v_paid, v_total
+    from public.bills b
+   where b.household_id = hh;
+
+  return jsonb_build_object('items', v_items, 'count', v_count, 'cats', v_cats, 'billsPaid', v_paid, 'billsTotal', v_total);
+end $$;
+revoke all on function public.widget_summary(text) from public;
+grant execute on function public.widget_summary(text) to anon, authenticated;

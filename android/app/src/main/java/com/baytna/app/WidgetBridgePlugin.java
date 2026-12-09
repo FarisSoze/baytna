@@ -50,9 +50,46 @@ public class WidgetBridgePlugin extends Plugin {
             .putString("cats", call.getString("cats", "[]"))
             .putInt("billsPaid", call.getInt("billsPaid", 0))
             .putInt("billsTotal", call.getInt("billsTotal", 0))
+            .putLong("widgetLocalAt", System.currentTimeMillis())     // the widget trusts this over the server for a couple of minutes
             .apply();
         BaytnaWidget.refreshAll(getContext());
         call.resolve();
+    }
+
+    /** What the widget needs to fetch its own summary: the project address, the public (publishable) key and the widget's read-only key.
+     *  Never the user's session or refresh token. */
+    @PluginMethod
+    public void setWidgetKey(PluginCall call) {
+        String url = call.getString("url", ""), anon = call.getString("anon", ""), key = call.getString("key", "");
+        if (url == null || !url.startsWith("https://") || anon == null || anon.isEmpty() || key == null || !key.startsWith("bw_")) {
+            call.reject("bad widget key");
+            return;
+        }
+        getContext().getSharedPreferences(PREFS, 0).edit()
+            .putString("widgetUrl", url)
+            .putString("widgetAnon", anon)
+            .putString("widgetKey", key)
+            .putString("widgetOwner", call.getString("owner", ""))
+            .apply();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void clearWidgetKey(PluginCall call) {
+        getContext().getSharedPreferences(PREFS, 0).edit()
+            .remove("widgetUrl").remove("widgetAnon").remove("widgetKey").remove("widgetOwner")
+            .apply();
+        call.resolve();
+    }
+
+    /** Who the stored widget key was made for ("user:household"), or "" when there is none. */
+    @PluginMethod
+    public void widgetKeyInfo(PluginCall call) {
+        android.content.SharedPreferences prefs = getContext().getSharedPreferences(PREFS, 0);
+        String key = prefs.getString("widgetKey", "");
+        JSObject res = new JSObject();
+        res.put("owner", key == null || key.isEmpty() ? "" : prefs.getString("widgetOwner", ""));
+        call.resolve(res);
     }
 
     /** Texts shared into the app (Google Maps links), handed to the web app once. */

@@ -151,7 +151,10 @@ public class WidgetBridgePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setIcon", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setTheme", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "listen", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "stopListening", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "stopListening", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setWidgetKey", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "clearWidgetKey", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "widgetKeyInfo", returnType: CAPPluginReturnPromise)
     ]
     static var pendingAction: String?
     /// Links shared from the share sheet that came in through baytna://places?t=… (used when the App Group is not shared).
@@ -258,8 +261,36 @@ public class WidgetBridgePlugin: CAPPlugin, CAPBridgedPlugin {
         store.set(call.getString("cats") ?? "[]", forKey: "cats")
         store.set(call.getInt("billsPaid") ?? 0, forKey: "billsPaid")
         store.set(call.getInt("billsTotal") ?? 0, forKey: "billsTotal")
+        store.set(Date().timeIntervalSince1970, forKey: "widgetLocalAt")     // the widget trusts this over the server for a couple of minutes
         WidgetCenter.shared.reloadAllTimelines()
         call.resolve()
+    }
+
+    /// What the widget needs to fetch its own summary: the project address, the public (publishable) key and the widget's read-only key.
+    /// Never the user's session or refresh token.
+    @objc func setWidgetKey(_ call: CAPPluginCall) {
+        guard let url = call.getString("url"), url.hasPrefix("https://"),
+              let anon = call.getString("anon"), !anon.isEmpty,
+              let key = call.getString("key"), key.hasPrefix("bw_") else { call.reject("bad widget key"); return }
+        let store = UserDefaults(suiteName: baytnaGroup) ?? UserDefaults.standard
+        store.set(url, forKey: "widgetUrl")
+        store.set(anon, forKey: "widgetAnon")
+        store.set(key, forKey: "widgetKey")
+        store.set(call.getString("owner") ?? "", forKey: "widgetOwner")
+        call.resolve()
+    }
+
+    @objc func clearWidgetKey(_ call: CAPPluginCall) {
+        let store = UserDefaults(suiteName: baytnaGroup) ?? UserDefaults.standard
+        for k in ["widgetUrl", "widgetAnon", "widgetKey", "widgetOwner"] { store.removeObject(forKey: k) }
+        call.resolve()
+    }
+
+    /// Who the stored widget key was made for ("user:household"), or "" when there is none.
+    @objc func widgetKeyInfo(_ call: CAPPluginCall) {
+        let store = UserDefaults(suiteName: baytnaGroup) ?? UserDefaults.standard
+        let has = !(store.string(forKey: "widgetKey") ?? "").isEmpty
+        call.resolve(["owner": has ? (store.string(forKey: "widgetOwner") ?? "") : ""])
     }
 
     @objc func consumeAction(_ call: CAPPluginCall) {

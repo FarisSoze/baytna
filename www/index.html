@@ -1121,7 +1121,7 @@ async function load(){
   S.tags = tg.data; S.items = it.data.map(fromRow);
   const freshUrgent = knew ? S.items.filter(i => !knew.has(i.id) && i.prio === 'urgent' && !i.done && !isAppt(i) && i.by && i.by !== S.me) : []; S.bills = bl.error ? S.bills : bl.data.map(billFrom); S.places = pl.error ? (S.places || []) : pl.data.map(placeFrom);
   if (S.filter !== 'all' && !S.tags.some(t => t.id === S.filter)) S.filter = 'all';
-  render(); subscribe(); urgentAlert(freshUrgent); return true;
+  render(); subscribe(); urgentAlert(freshUrgent); ensureWidgetKey(); return true;
 }
 // Realtime: any change by anyone in the household refreshes the list. Row-level security limits what arrives.
 let chan = null, relT;
@@ -1846,7 +1846,7 @@ $('#leaveForm').onsubmit = async e => {
   const {error} = await sb.rpc('leave_household', {p_keep:keep});
   btn.disabled = false;
   if (error){ console.error(error); err.textContent = /alone/.test(error.message) ? 'أنت أصلاً لحالك، ما فيه مشاركة تخرج منها.' : 'تعذّر الخروج، تحقق من الاتصال وحاول مرة ثانية.'; err.classList.add('show'); return; }
-  closeSheet($('#leaveDlg')); unsubscribe(); await load();
+  closeSheet($('#leaveDlg')); unsubscribe(); clearWidgetKey(); await load();
   toast(keep === 'mine' ? 'صار لك قائمة لحالك بمهامك فقط' : 'صار لك قائمة لحالك بكل المهام');
 };
 
@@ -1896,7 +1896,7 @@ async function enter(userId){
 }
 sb.auth.onAuthStateChange(ev => {
   if (ev !== 'SIGNED_OUT') return;
-  unsubscribe(); S = blank(); save(); render(); $('#auth').classList.add('show');
+  unsubscribe(); clearWidgetKey(); S = blank(); save(); render(); $('#auth').classList.add('show');
 });
 
 
@@ -1920,6 +1920,30 @@ function syncWidget(){
       cats:JSON.stringify(S.tags.slice(0, 4).map(t => ({n:t.name, c:HEX[t.color] || HEX.slate, x:list.filter(i => i.tag === t.id).length}))),
       billsPaid:S.bills.filter(b => b.paid).length, billsTotal:S.bills.length}).catch(e => console.warn('widget', e));
   }, 400);
+}
+// The widget refreshes itself from Supabase every ~15 minutes with its own read-only key (never the session).
+// One key per person and household: made once, and again only after a sign-in as someone else, or a join or leave.
+let wkFor = '', wkBusy = null;
+function ensureWidgetKey(){
+  if (!isNative() || !S.me || !S.hid) return;
+  const owner = S.me + ':' + S.hid;
+  if (wkFor === owner || wkBusy) return;
+  wkBusy = (async () => {
+    try {
+      const r = await native('WidgetBridge', 'widgetKeyInfo');
+      if (!r || r.owner !== owner){
+        const {data, error} = await sb.rpc('widget_key_create');
+        if (error || typeof data !== 'string') throw error || new Error('no key');
+        if (S.me + ':' + S.hid !== owner) return;            // signed out or moved on while waiting
+        await native('WidgetBridge', 'setWidgetKey', {url:SB_URL, anon:SB_KEY, key:data, owner});
+      }
+    } catch (e) { console.warn('widget key', e); }
+    finally { wkFor = owner; wkBusy = null; }                  // tried once this session; the widget keeps its saved list meanwhile
+  })();
+}
+function clearWidgetKey(){
+  wkFor = '';
+  if (isNative()) native('WidgetBridge', 'clearWidgetKey').catch(e => console.warn('widget key', e));
 }
 // The widget plus button opens the app with baytna://add; the shell keeps it until we ask.
 async function consumeAction(){

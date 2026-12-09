@@ -65,7 +65,51 @@ struct BaytnaProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<BaytnaEntry>) -> Void) {
-        completion(Timeline(entries: [load()], policy: .after(Date().addingTimeInterval(1800))))
+        Remote.refresh {
+            completion(Timeline(entries: [self.load()], policy: .after(Date().addingTimeInterval(900))))
+        }
+    }
+}
+
+/// Fetches the latest summary from Supabase with the widget's own read-only key, so the widget stays current without opening the app.
+/// On success it writes the same keys the app writes; on any failure the stored list stays as it is.
+private enum Remote {
+    static func refresh(_ done: @escaping () -> Void) {
+        guard let store = UserDefaults(suiteName: baytnaGroup),
+              let base = store.string(forKey: "widgetUrl"), base.hasPrefix("https://"),
+              let anon = store.string(forKey: "widgetAnon"), !anon.isEmpty,
+              let key = store.string(forKey: "widgetKey"), !key.isEmpty,
+              let url = URL(string: base + "/rest/v1/rpc/widget_summary") else { done(); return }
+        // The app just handed over its own list (an edit may still be on its way to the server): that one is fresher.
+        let localAt = store.double(forKey: "widgetLocalAt")
+        if Date().timeIntervalSince1970 - localAt < 120 { done(); return }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue(anon, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + anon, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["p_key": key])
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 10
+        let session = URLSession(configuration: config)
+        session.dataTask(with: req) { data, response, _ in
+            defer { session.finishTasksAndInvalidate(); done() }
+            guard let data = data, (response as? HTTPURLResponse)?.statusCode == 200,
+                  let summary = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let items = summary["items"] as? [Any], let cats = summary["cats"] as? [Any],
+                  let itemsJSON = try? JSONSerialization.data(withJSONObject: items),
+                  let catsJSON = try? JSONSerialization.data(withJSONObject: cats) else { return }
+            // Signed out, or the app wrote a newer list, while this was on its way.
+            guard store.string(forKey: "widgetKey") == key, store.double(forKey: "widgetLocalAt") == localAt else { return }
+            store.set(String(decoding: itemsJSON, as: UTF8.self), forKey: "items")
+            store.set(String(decoding: catsJSON, as: UTF8.self), forKey: "cats")
+            store.set((summary["count"] as? NSNumber)?.intValue ?? 0, forKey: "count")
+            store.set((summary["billsPaid"] as? NSNumber)?.intValue ?? 0, forKey: "billsPaid")
+            store.set((summary["billsTotal"] as? NSNumber)?.intValue ?? 0, forKey: "billsTotal")
+            store.set(true, forKey: "signedIn")
+        }.resume()
     }
 }
 

@@ -28,6 +28,70 @@ public class BaytnaWidget extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
         for (int id : ids) update(context, mgr, id);
+        fetch(context);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean fetching = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * Every 30 minutes (and when the widget is added) Android calls onUpdate; this asks Supabase for the latest summary with the widget's
+     * own read-only key, so the widget stays current without opening the app. On any failure the stored list stays as it is.
+     */
+    private void fetch(Context context) {
+        final Context app = context.getApplicationContext();
+        final SharedPreferences prefs = app.getSharedPreferences(WidgetBridgePlugin.PREFS, 0);
+        final String base = prefs.getString("widgetUrl", ""), anon = prefs.getString("widgetAnon", ""), key = prefs.getString("widgetKey", "");
+        if (base == null || !base.startsWith("https://") || anon == null || anon.isEmpty() || key == null || key.isEmpty()) return;
+        // The app just handed over its own list (an edit may still be on its way to the server): that one is fresher.
+        final long localAt = prefs.getLong("widgetLocalAt", 0);
+        if (System.currentTimeMillis() - localAt < 120000) return;
+        if (!fetching.compareAndSet(false, true)) return;
+        final PendingResult pending = goAsync();
+        new Thread(() -> {
+            java.net.HttpURLConnection con = null;
+            try {
+                con = (java.net.HttpURLConnection) new java.net.URL(base + "/rest/v1/rpc/widget_summary").openConnection();
+                con.setRequestMethod("POST");
+                con.setConnectTimeout(10000);
+                con.setReadTimeout(10000);
+                con.setUseCaches(false);
+                con.setDoOutput(true);
+                con.setRequestProperty("apikey", anon);
+                con.setRequestProperty("Authorization", "Bearer " + anon);
+                con.setRequestProperty("Content-Type", "application/json");
+                con.setRequestProperty("Accept", "application/json");
+                byte[] body = new JSONObject().put("p_key", key).toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                try (java.io.OutputStream out = con.getOutputStream()) { out.write(body); }
+                if (con.getResponseCode() != 200) return;
+                StringBuilder text = new StringBuilder();
+                try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(con.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    for (int n; (n = in.read(buf)) > 0; ) text.append(buf, 0, n);
+                }
+                String raw = text.toString().trim();
+                if (!raw.startsWith("{")) return;                       // null: unknown key, or no longer in that household
+                JSONObject summary = new JSONObject(raw);
+                JSONArray items = summary.optJSONArray("items"), cats = summary.optJSONArray("cats");
+                if (items == null || cats == null) return;
+                // Signed out, or the app wrote a newer list, while this was on its way.
+                if (!key.equals(prefs.getString("widgetKey", "")) || prefs.getLong("widgetLocalAt", 0) != localAt) return;
+                prefs.edit()
+                    .putString("items", items.toString())
+                    .putString("cats", cats.toString())
+                    .putInt("count", summary.optInt("count", 0))
+                    .putInt("billsPaid", summary.optInt("billsPaid", 0))
+                    .putInt("billsTotal", summary.optInt("billsTotal", 0))
+                    .putBoolean("signedIn", true)
+                    .commit();
+                refreshAll(app);
+            } catch (Exception ignored) {
+                // offline or the server is asleep: keep showing what is stored
+            } finally {
+                if (con != null) con.disconnect();
+                fetching.set(false);
+                pending.finish();
+            }
+        }, "baytna-widget").start();
     }
 
     @Override
